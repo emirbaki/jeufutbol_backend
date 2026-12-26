@@ -87,7 +87,6 @@ export class InstagramPostGateway extends AsyncPostGateway {
       for (const url of media!) {
         this.logger.log(`[Instagram] Media URL: ${accountID}`);
         this.logger.log(`[Instagram] Media URL: ${url}`);
-        this.logger.log(`[Instagram] Access Token: ${access_token}`);
         const mediaContainer = await axios
           .post(
             `${GRAPH_API_BASE}/${accountID}/media`,

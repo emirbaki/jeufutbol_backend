@@ -20,12 +20,9 @@ import { TiktokPostGateway } from './gateways/tiktok.gateway';
 import { XPostGateway } from './gateways/x.gateway';
 import { YoutubePostGateway } from './gateways/youtube.gateway';
 import { Credential } from 'src/entities/credential.entity';
-import { CredentialsService } from 'src/credentials/credential.service';
 import { CredentialsModule } from 'src/credentials/credential.module';
 import { UploadModule } from 'src/upload/upload.module';
 import { TweetsModule } from 'src/tweets/tweets.module';
-import { TokenRefreshService } from 'src/credentials/token-refresher.service';
-import { EncryptionService } from 'src/credentials/token-encryption.service';
 import { TiktokPollingProcessor } from './processors/tiktok-polling.processor';
 import { AsyncPollingProcessor } from './processors/async-polling.processor';
 import { ScheduledPostProcessor } from './processors/scheduled-post.processor';
@@ -66,9 +63,7 @@ import { WorkspacesModule } from '../workspaces/workspaces.module';
     ),
   ],
   providers: [
-    CredentialsService,
-    TokenRefreshService,
-    EncryptionService,
+    // CredentialsService comes from CredentialsModule. A second provider here ran its cron twice.
     PostsService,
     PostsResolver,
     AnalyticsService,

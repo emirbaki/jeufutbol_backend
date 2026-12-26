@@ -49,25 +49,32 @@ export class Credential {
   @Column({ type: 'uuid' })
   userId: string;
 
-  @Field()
+  // The four secret columns have no @Field, so GraphQL cannot return them.
   @Column({ type: 'text' })
   encryptedData: string;
 
-  @Field(() => String, { nullable: true })
   @Column({ type: 'text', nullable: true })
   refreshToken: string | null;
 
-  @Field(() => String, { nullable: true })
   @Column({ type: 'text', nullable: true })
   accessToken: string | null;
 
-  @Field(() => String, { nullable: true })
   @Column({ type: 'text', nullable: true })
   accessSecret: string | null;
 
   @Field(() => Date, { nullable: true })
   @Column({ type: 'timestamptz', nullable: true })
   tokenExpiresAt: Date | null;
+
+  /** Set when the token cannot be refreshed and a person must connect the account again. */
+  @Field(() => Date, { nullable: true })
+  @Column({ type: 'timestamptz', nullable: true })
+  reauthRequiredAt: Date | null;
+
+  /** A short reason with no token in it. */
+  @Field(() => String, { nullable: true })
+  @Column({ type: 'text', nullable: true })
+  lastRefreshError: string | null;
 
   @Field(() => String, { nullable: true })
   @Column({ type: 'text', nullable: true })

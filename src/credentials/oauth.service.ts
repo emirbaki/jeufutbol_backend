@@ -1,8 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
+import { createHash } from 'crypto';
 import { firstValueFrom } from 'rxjs';
 import { PlatformName } from '../entities/credential.entity';
+import { describeProviderError } from './token-refresh.error';
 
 interface OAuthConfig {
   clientId: string;
@@ -15,6 +17,7 @@ interface OAuthConfig {
 
 @Injectable()
 export class OAuthService {
+  private readonly logger = new Logger(OAuthService.name);
   private configs: Map<PlatformName, OAuthConfig>;
 
   constructor(
@@ -142,9 +145,9 @@ export class OAuthService {
   }
 
   /**
-   * Get OAuth authorization URL
+   * Get OAuth authorization URL. X needs a PKCE verifier.
    */
-  getAuthorizationUrl(platform: PlatformName, state: string): string {
+  getAuthorizationUrl(platform: PlatformName, state: string, codeVerifier?: string): string {
     const config = this.configs.get(platform);
     if (!config) {
       throw new Error(`OAuth not configured for ${platform}`);
@@ -172,8 +175,9 @@ export class OAuthService {
 
     // Platform-specific additions
     if (platform === PlatformName.X) {
-      params.append('code_challenge', 'challenge');
-      params.append('code_challenge_method', 'plain');
+      if (!codeVerifier) throw new Error('X needs a PKCE code verifier');
+      params.append('code_challenge', createHash('sha256').update(codeVerifier).digest('base64url'));
+      params.append('code_challenge_method', 'S256');
       params.set('scope', config.scope.join(' '));
     } else if (platform === PlatformName.TIKTOK) {
       params = new URLSearchParams({
@@ -195,7 +199,6 @@ export class OAuthService {
         prompt: 'consent', // Force consent to get refresh token
       });
     }
-    console.log(`${config.authUrl}?${params.toString()}`);
     return `${config.authUrl}?${params.toString()}`;
   }
 
@@ -205,6 +208,7 @@ export class OAuthService {
   async exchangeCodeForToken(
     platform: PlatformName,
     code: string,
+    codeVerifier?: string,
   ): Promise<{
     accessToken: string;
     accessSecret?: string;
@@ -226,7 +230,8 @@ export class OAuthService {
     });
 
     if (platform === PlatformName.X) {
-      params.set('code_verifier', 'challenge');
+      if (!codeVerifier) throw new Error('X needs a PKCE code verifier');
+      params.set('code_verifier', codeVerifier);
     } else if (platform === PlatformName.TIKTOK) {
       params = new URLSearchParams({
         client_key: config.clientId,
@@ -254,7 +259,10 @@ export class OAuthService {
       }),
     );
 
-    console.log(`[OAuth] Token response for ${platform}:`, JSON.stringify(response.data, null, 2));
+    // TikTok can answer 200 with an error in the body.
+    if (!response.data?.access_token) {
+      throw new Error(`${platform} did not give a token (${describeProviderError({ response })}).`);
+    }
 
     let accessToken = response.data?.access_token;
     let refreshToken = response.data?.refresh_token;
@@ -286,10 +294,11 @@ export class OAuthService {
           ),
         );
 
+        if (!exchangeResponse.data?.access_token) throw { response: exchangeResponse };
         accessToken = exchangeResponse.data.access_token;
         expiresIn = exchangeResponse.data.expires_in || 5184000; // ~60 days
       } catch (error) {
-        console.error(`Failed to exchange for long-lived token for ${platform}:`, error);
+        throw this.longLivedError(platform, error);
       }
     }
 
@@ -309,10 +318,11 @@ export class OAuthService {
           ),
         );
 
+        if (!exchangeResponse.data?.access_token) throw { response: exchangeResponse };
         accessToken = exchangeResponse.data.access_token;
         expiresIn = exchangeResponse.data.expires_in || 5184000; // ~60 days
       } catch (error) {
-        console.error(`Failed to exchange for long-lived token for ${platform}:`, error);
+        throw this.longLivedError(platform, error);
       }
     }
 
@@ -323,6 +333,15 @@ export class OAuthService {
       expiresIn,
       scope,
     };
+  }
+
+  /**
+   * Without the long-lived token the account stops within hours, so the connection must fail.
+   */
+  private longLivedError(platform: PlatformName, error: any): Error {
+    const reason = describeProviderError(error);
+    this.logger.error(`The long-lived ${platform} token exchange failed: ${reason}`);
+    return new Error(`${platform} did not give a long-lived token (${reason}). Try to connect again.`);
   }
 
   /**

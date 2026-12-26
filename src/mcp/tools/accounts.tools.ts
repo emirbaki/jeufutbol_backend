@@ -9,11 +9,12 @@ import { McpToolDef, McpToolGroup } from '../mcp-tool';
 import { McpAuthContext } from '../mcp-auth.context';
 import { platformSchema, workspaceRefSchema } from '../schemas/post.schemas';
 
-type TokenState = 'valid' | 'expired' | 'unknown';
+type TokenState = 'valid' | 'expired' | 'unknown' | 'reauth_required';
 
-function tokenState(expiresAt: Date | null): TokenState {
-  if (!expiresAt) return 'unknown';
-  return new Date(expiresAt).getTime() > Date.now() ? 'valid' : 'expired';
+function tokenState({ tokenExpiresAt, reauthRequiredAt }: Credential): TokenState {
+  if (reauthRequiredAt) return 'reauth_required';
+  if (!tokenExpiresAt) return 'unknown';
+  return new Date(tokenExpiresAt).getTime() > Date.now() ? 'valid' : 'expired';
 }
 
 const listAccountsSchema = z.object({
@@ -109,7 +110,7 @@ export class AccountToolsGroup implements McpToolGroup {
       platform: c.platform,
       accountName: c.accountName,
       workspace: (c.workspaceId && slugs.get(c.workspaceId)) || defaultSlug,
-      tokenState: tokenState(c.tokenExpiresAt),
+      tokenState: tokenState(c),
     }));
     return {
       accounts,

@@ -10,12 +10,18 @@ import {
   Delete,
   Param,
   NotFoundException,
+  BadRequestException,
+  Logger,
 } from '@nestjs/common';
+import { randomBytes } from 'crypto';
 import { Request, Response } from 'express';
 import { AuthGuard } from '@nestjs/passport';
 import { CredentialsService } from './credential.service';
 import { PlatformName } from '../entities/credential.entity';
 import { OAuthService } from './oauth.service';
+import { OAuthStateService } from './oauth-state.service';
+import { describeProviderError } from './token-refresh.error';
+import { isAllowedOrigin } from '../utils/allowed-origins';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { User } from '../entities/user.entity';
 import { CombinedAuthGuard } from '../auth/guards/combined-auth.guard';
@@ -28,11 +34,18 @@ import { WorkspaceAccessService } from '../workspaces/workspace-access.service';
 import { assertCanManageCredential } from './credential-access';
 import { readWorkspaceHeader } from '../workspaces/active-workspace.decorator';
 
+function defaultFrontendUrl(): string {
+  return process.env.FRONTEND_URL || process.env.FRONTEND_URL_PROD || 'http://localhost:4200';
+}
+
 @Controller('credentials')
 export class CredentialsController {
+  private readonly logger = new Logger(CredentialsController.name);
+
   constructor(
     private credentialsService: CredentialsService,
     private oauthService: OAuthService,
+    private oauthStateService: OAuthStateService,
     private workspacesService: WorkspacesService,
     private accessService: WorkspaceAccessService,
   ) { }
@@ -61,21 +74,21 @@ export class CredentialsController {
     const access = await this.accessService.accessFor(user, apiKey);
     const workspace = await this.workspacesService.resolve(tenantId, workspaceRef, access);
     const origin = req.get('origin') || req.get('referer')?.split('/').slice(0, 3).join('/');
-    const frontendUrl = origin || process.env.FRONTEND_URL || 'http://localhost:4200';
+    // Only our own frontend can receive the result of the flow.
+    const frontendUrl = isAllowedOrigin(origin) ? origin! : defaultFrontendUrl();
+    const codeVerifier = platform === PlatformName.X ? randomBytes(32).toString('base64url') : undefined;
 
-    const state = Buffer.from(
-      JSON.stringify({
-        userId,
-        tenantId,
-        workspaceId: workspace.id,
-        platform,
-        credentialName,
-        frontendUrl, // Store origin in state
-        timestamp: Date.now(),
-      }),
-    ).toString('base64');
+    const state = await this.oauthStateService.create({
+      userId,
+      tenantId,
+      workspaceId: workspace.id,
+      platform,
+      credentialName,
+      frontendUrl,
+      codeVerifier,
+    });
 
-    const authUrl = this.oauthService.getAuthorizationUrl(platform, state);
+    const authUrl = this.oauthService.getAuthorizationUrl(platform, state, codeVerifier);
 
     return { authUrl, state };
   }
@@ -87,21 +100,31 @@ export class CredentialsController {
   async handleOAuthCallback(
     @Query('code') code: string,
     @Query('state') state: string,
-    @Req() req: Request,
+    @Query('error') providerError: string | undefined,
     @Res() res: Response,
   ): Promise<void> {
+    let frontendUrl = defaultFrontendUrl();
     try {
-      // Decode state
-      const stateData = JSON.parse(Buffer.from(state, 'base64').toString());
-      const { userId, tenantId, workspaceId, platform, credentialName, frontendUrl: storedFrontendUrl } = stateData;
+      const stateData = await this.oauthStateService.consume(state);
+      if (!stateData) {
+        throw new Error('This connection link expired or was used already. Start the connection again.');
+      }
+      frontendUrl = stateData.frontendUrl;
+      const { userId, tenantId, workspaceId, platform, credentialName, codeVerifier } = stateData;
 
-      // A state from an old tab has no workspaceId. The lookup also checks the tenant.
+      // The person cancelled, or the platform refused the request.
+      if (providerError || !code) {
+        throw new Error(`The ${platform} connection was cancelled or refused. Try again.`);
+      }
+
+      // The workspace can disappear while the popup is open.
       const workspace = await this.workspacesService.resolve(tenantId, workspaceId);
 
       // Exchange code for tokens
       const tokenData = await this.oauthService.exchangeCodeForToken(
         platform,
         code,
+        codeVerifier,
       );
 
       // Get account info
@@ -128,9 +151,6 @@ export class CredentialsController {
         },
       );
 
-      // Use stored frontend URL or fallback
-      const frontendUrl = storedFrontendUrl || process.env.FRONTEND_URL || 'http://localhost:4200';
-
       // Redirect to frontend callback route
       const redirectUrl = new URL(`${frontendUrl}/oauth/callback`);
       redirectUrl.searchParams.append('status', 'success');
@@ -139,18 +159,15 @@ export class CredentialsController {
 
       res.redirect(redirectUrl.toString());
     } catch (error: any) {
-      console.error('OAuth callback error:', error);
-
-      // Try to recover frontend URL from state if possible, otherwise fallback
-      let frontendUrl = process.env.FRONTEND_URL || 'http://localhost:4200';
-      try {
-        const stateData = JSON.parse(Buffer.from(state, 'base64').toString());
-        if (stateData.frontendUrl) frontendUrl = stateData.frontendUrl;
-      } catch (e) { }
+      // Never log the raw error: an axios error holds the code and the client secret.
+      const reason = error.response?.status && error.config
+        ? `The platform refused the connection (${describeProviderError(error)}).`
+        : error.message;
+      this.logger.error(`OAuth callback failed: ${reason}`);
 
       const redirectUrl = new URL(`${frontendUrl}/oauth/callback`);
       redirectUrl.searchParams.append('status', 'error');
-      redirectUrl.searchParams.append('error', error.message || 'Failed to connect account');
+      redirectUrl.searchParams.append('error', reason || 'Failed to connect account');
 
       res.redirect(redirectUrl.toString());
     }
@@ -199,6 +216,7 @@ export class CredentialsController {
       accountImage: cred.accountImage,
       isActive: cred.isActive,
       tokenExpiresAt: cred.tokenExpiresAt,
+      reauthRequiredAt: cred.reauthRequiredAt,
       workspaceId: cred.workspaceId,
       userId: cred.userId,
       createdAt: cred.createdAt,
@@ -255,8 +273,7 @@ export class CredentialsController {
         tokenExpiresAt: credential?.tokenExpiresAt,
       };
     } catch (error: any) {
-      console.error('Token refresh failed:', error);
-      throw new Error(error.message || 'Failed to refresh token');
+      throw new BadRequestException(error.message || 'Failed to refresh token');
     }
   }
 

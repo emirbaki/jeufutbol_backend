@@ -44,7 +44,7 @@ For other clients, use these values:
 | Group | Tool | Scope | Input | Output |
 |---|---|---|---|---|
 | Accounts | `list_workspaces` | `credentials:read` | none | Each workspace: `workspace` (slug), `name`, `isDefault`, `accountCount` |
-| Accounts | `list_connected_accounts` | `credentials:read` | `platform?`, `workspace?` | Each account: `credentialId`, `platform`, `accountName`, `workspace`, `tokenState` |
+| Accounts | `list_connected_accounts` | `credentials:read` | `platform?`, `workspace?` | Each account: `credentialId`, `platform`, `accountName`, `workspace`, `tokenState` (`valid`, `expired`, `unknown`, or `reauth_required` when a person must connect the account again) |
 | Accounts | `get_tiktok_creator_info` | `posts:read` | `workspace?` | Privacy options, posting limits, interaction settings of the TikTok account in the workspace |
 | Media | `create_upload` | `posts:write` | `filename`, `sizeBytes`, `mimeType` | `uploadId`, `uploadToken`, `chunkSize`, `totalChunks`, `expiresAt`, `commands` |
 | Media | `complete_upload` | `posts:write` | `uploadId` | `mediaUrl`, `size` |
