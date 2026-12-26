@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, LessThan, Not, IsNull } from 'typeorm';
+import { Repository, In, IsNull, LessThan, MoreThan } from 'typeorm';
 import {
   Credential,
   PlatformName,
@@ -11,11 +11,30 @@ import { TokenRefreshService } from './token-refresher.service';
 import { Workspace } from '../entities/workspace.entity';
 import { WorkspacesService } from '../workspaces/workspaces.service';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { EmailService } from '../email/email.service';
+import { OAuthService } from './oauth.service';
+import { TokenRefreshError, describeProviderError, toRefreshError } from './token-refresh.error';
+
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/** Meta gives no refresh token. A valid access token gets a new one, an expired token cannot. */
+const SELF_REFRESHING = [PlatformName.INSTAGRAM, PlatformName.FACEBOOK];
+const WITH_REFRESH_TOKEN = [PlatformName.X, PlatformName.TIKTOK, PlatformName.YOUTUBE];
+
+/** The time before the expiry at which a refresh starts. */
+const CRON_MARGIN = { selfRefreshing: 10 * DAY, withRefreshToken: 12 * HOUR };
+/** On demand is the second chance, for example after a long stop of the server. */
+const ON_DEMAND_MARGIN = { selfRefreshing: DAY, withRefreshToken: 5 * MINUTE };
+type Margin = typeof CRON_MARGIN;
+
+const isSelfRefreshing = (c: Credential) => SELF_REFRESHING.includes(c.platform);
+const isExpired = (c: Credential) => !!c.tokenExpiresAt && c.tokenExpiresAt.getTime() <= Date.now();
 
 @Injectable()
 export class CredentialsService {
   private readonly logger = new Logger(CredentialsService.name);
-  private readonly encryptionKey: Buffer;
 
   constructor(
     @InjectRepository(Credential)
@@ -23,10 +42,13 @@ export class CredentialsService {
     private encryptionService: EncryptionService,
     private tokenRefreshService: TokenRefreshService,
     private workspacesService: WorkspacesService,
+    private emailService: EmailService,
+    private oauthService: OAuthService,
   ) { }
 
   /**
-   * Save OAuth2 credentials
+   * Save OAuth2 credentials. A new connection of the same account in the same
+   * workspace updates its newest row, and makes older copies inactive.
    */
   async saveOAuthCredential(
     userId: string,
@@ -44,13 +66,20 @@ export class CredentialsService {
       scope?: string[];
     },
   ): Promise<Credential> {
-    const credential = new Credential();
+    const [current, ...copies] = await this.credentialRepository.find({
+      where: { tenantId, workspaceId, platform, accountId: oauthData.accountId },
+      order: { createdAt: 'DESC' },
+    });
+    const credential = current ?? new Credential();
     credential.userId = userId;
     credential.tenantId = tenantId;
     credential.workspaceId = workspaceId;
     credential.platform = platform;
     credential.type = CredentialType.OAUTH2;
-    credential.name = name;
+    credential.name = current?.name ?? name;
+    credential.isActive = true;
+    credential.reauthRequiredAt = null;
+    credential.lastRefreshError = null;
     credential.accessToken = this.encryptionService.encrypt(
       oauthData.accessToken,
     );
@@ -71,7 +100,11 @@ export class CredentialsService {
       JSON.stringify(oauthData),
     );
 
-    return this.credentialRepository.save(credential);
+    const saved = await this.credentialRepository.save(credential);
+    if (copies.length > 0) {
+      await this.credentialRepository.update({ id: In(copies.map((c) => c.id)) }, { isActive: false });
+    }
+    return saved;
   }
 
   /**
@@ -87,7 +120,7 @@ export class CredentialsService {
   }
 
   /**
-   * Get decrypted access token
+   * Get decrypted access token. Refreshes it first when it is about to expire.
    */
   async getAccessToken(
     credentialId: string,
@@ -97,121 +130,158 @@ export class CredentialsService {
     if (!credential) {
       throw new Error('Credential not found');
     }
-    // If no refresh token, assume long-lived access token (e.g., Instagram)
-    if (!credential.refreshToken) {
-      // Optional: check expiry
-      if (credential.tokenExpiresAt && credential.tokenExpiresAt < new Date()) {
-        throw new Error('Access token expired and no refresh token available');
-      }
-      return this.encryptionService.decrypt(credential.accessToken!);
-    }
-    // Check if token is expired and refresh if needed
-    if (this.isTokenExpired(credential)) {
-      await this.refreshAccessToken(credentialId, tenantId);
-      // Reload credential after refresh
-      return this.getAccessToken(credentialId, tenantId);
-    }
-
-    return this.encryptionService.decrypt(credential.accessToken!);
+    return this.freshAccessToken(credential);
   }
 
   /**
-   * Check if token is expired
-   */
-  private isTokenExpired(credential: Credential): boolean {
-    if (!credential.tokenExpiresAt) return false;
-
-    // Consider token expired 5 minutes before actual expiry
-    const bufferTime = 5 * 60 * 1000;
-    return Date.now() >= credential.tokenExpiresAt.getTime() - bufferTime;
-  }
-
-  /**
-   * Refresh access token
+   * Refresh the token now, also when it is not about to expire.
    */
   public async refreshAccessToken(
     credentialId: string,
     tenantId: string,
   ): Promise<void> {
     const credential = await this.getCredential(credentialId, tenantId);
-
-    if (!credential!.refreshToken) {
-      throw new Error('No refresh token available');
+    if (!credential) {
+      throw new Error('Credential not found');
     }
-    this.logger.log(`Refreshing token for credential ${credential!.id}`);
-
-    // Call platform-specific refresh endpoint
-    const newTokenData = await this.refreshTokenByPlatform(credential!);
-
-    // Update credential
-    credential!.accessToken = this.encryptionService.encrypt(
-      newTokenData.accessToken,
-    );
-    if (newTokenData.refreshToken) {
-      credential!.refreshToken = this.encryptionService.encrypt(
-        newTokenData.refreshToken,
-      );
+    // Instagram refuses a token that is less than 24 hours old. A new token has 60 days.
+    if (
+      credential.platform === PlatformName.INSTAGRAM &&
+      (credential.tokenExpiresAt?.getTime() ?? 0) > Date.now() + 59 * DAY
+    ) {
+      throw new Error('This Instagram token is less than 24 hours old. It does not need a refresh yet.');
     }
-    credential!.tokenExpiresAt = new Date(
-      Date.now() + newTokenData.expiresIn * 1000,
-    );
+    const { error } = await this.refreshLocked(credential.id, null);
+    if (error) throw error;
+  }
 
-    await this.credentialRepository.save(credential!);
+  private async freshAccessToken(credential: Credential): Promise<string> {
+    let current = credential;
+    if (!current.reauthRequiredAt && this.isDue(current, ON_DEMAND_MARGIN)) {
+      const { credential: refreshed, error } = await this.refreshLocked(current.id, ON_DEMAND_MARGIN);
+      if (!refreshed) throw new Error('Credential not found');
+      current = refreshed;
+      // After a temporary error the current token is good until it expires.
+      if (error && !error.permanent && isExpired(current)) throw error;
+    }
+    if (current.reauthRequiredAt || !current.accessToken) {
+      throw new Error(`Reconnect the ${current.platform} account "${current.accountName}". Its access is no longer valid.`);
+    }
+    return this.encryptionService.decrypt(current.accessToken);
+  }
+
+  private isDue(credential: Credential, margin: Margin): boolean {
+    if (!credential.tokenExpiresAt) return false;
+    const ms = isSelfRefreshing(credential) ? margin.selfRefreshing : margin.withRefreshToken;
+    return credential.tokenExpiresAt.getTime() < Date.now() + ms;
   }
 
   /**
-   * Platform-specific token refresh
+   * The only place that refreshes a token. It locks the row and reads it again,
+   * so two refreshes at the same time make one request. X accepts a refresh
+   * token once, so a second request would break the account.
+   * With margin null it refreshes in all cases.
    */
-  private async refreshTokenByPlatform(credential: Credential): Promise<{
-    accessToken: string;
-    refreshToken?: string;
-    expiresIn: number;
-  }> {
-    const platform = credential.platform;
-    // Implement platform-specific refresh logic
-    switch (platform) {
-      case PlatformName.X:
-        return this.tokenRefreshService.refreshTwitterToken(credential);
-      case PlatformName.FACEBOOK:
-        return this.tokenRefreshService.refreshFacebookToken(credential);
-      case PlatformName.INSTAGRAM:
-        return this.tokenRefreshService.refreshInstagramToken(credential);
-      case PlatformName.TIKTOK:
-        return this.tokenRefreshService.refreshTiktokToken(credential);
-      case PlatformName.YOUTUBE:
-        return this.tokenRefreshService.refreshYoutubeToken(credential);
-      // Add other platforms
-      default:
-        throw new Error(`Token refresh not implemented for ${platform}`);
+  private async refreshLocked(
+    credentialId: string,
+    margin: Margin | null,
+  ): Promise<{ credential: Credential | null; error?: TokenRefreshError }> {
+    const result = await this.credentialRepository.manager.transaction(async (manager) => {
+      const repository = manager.getRepository(Credential);
+      const credential = await repository.findOne({
+        where: { id: credentialId, isActive: true },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!credential) return { credential: null, needsPerson: false };
+      if (margin && (credential.reauthRequiredAt || !this.isDue(credential, margin))) {
+        return { credential, needsPerson: false };
+      }
+
+      let error: TokenRefreshError | undefined;
+      try {
+        await this.applyNewToken(credential);
+        this.logger.log(`Refreshed credential ${credential.id} (${credential.platform})`);
+      } catch (e) {
+        error = toRefreshError(credential.platform, e);
+        credential.lastRefreshError = error.message;
+      }
+
+      let needsPerson = false;
+      if (error?.permanent && !credential.reauthRequiredAt) {
+        if (await this.hasNewerCopy(repository, credential)) {
+          // The person connected the account again before copies were merged.
+          credential.isActive = false;
+        } else {
+          credential.reauthRequiredAt = new Date();
+          needsPerson = true;
+        }
+      }
+      await repository.save(credential);
+      return { credential, error, needsPerson };
+    });
+
+    if (result.error) {
+      this.logger.warn(`Credential ${credentialId}: ${result.error.message}`);
     }
+    if (result.credential && result.needsPerson) {
+      await this.notifyReconnect(result.credential.id);
+    }
+    return result;
   }
 
-  /**
-   * Refresh token using a credential entity directly (no userId/tenantId check).
-   * Used by getDecryptedAccessToken and the cron job for internal refreshes.
-   */
-  private async refreshTokenById(credential: Credential): Promise<void> {
-    if (!credential.refreshToken) {
-      throw new Error('No refresh token available');
-    }
-    this.logger.log(`Refreshing token for credential ${credential.id} (${credential.platform})`);
-
-    const newTokenData = await this.refreshTokenByPlatform(credential);
-
-    // Update credential in-place and save
-    credential.accessToken = this.encryptionService.encrypt(
-      newTokenData.accessToken,
-    );
-    if (newTokenData.refreshToken) {
-      credential.refreshToken = this.encryptionService.encrypt(
-        newTokenData.refreshToken,
+  private async applyNewToken(credential: Credential): Promise<void> {
+    if (isSelfRefreshing(credential)) {
+      if (isExpired(credential)) {
+        throw new TokenRefreshError(`The ${credential.platform} token expired.`, true);
+      }
+    } else if (!credential.refreshToken) {
+      throw new TokenRefreshError(
+        `The ${credential.platform} account has no refresh token.`,
+        isExpired(credential),
       );
     }
-    credential.tokenExpiresAt = new Date(
-      Date.now() + newTokenData.expiresIn * 1000,
-    );
 
-    await this.credentialRepository.save(credential);
+    const token = await this.tokenRefreshService.refresh(credential);
+    credential.accessToken = this.encryptionService.encrypt(token.accessToken);
+    if (token.refreshToken) {
+      credential.refreshToken = this.encryptionService.encrypt(token.refreshToken);
+    }
+    credential.tokenExpiresAt = new Date(Date.now() + token.expiresIn * 1000);
+    credential.reauthRequiredAt = null;
+    credential.lastRefreshError = null;
+  }
+
+  private async hasNewerCopy(repository: Repository<Credential>, credential: Credential): Promise<boolean> {
+    if (!credential.accountId) return false;
+    const copy = await repository.findOne({
+      where: {
+        tenantId: credential.tenantId,
+        workspaceId: credential.workspaceId ?? IsNull(),
+        platform: credential.platform,
+        accountId: credential.accountId,
+        isActive: true,
+        createdAt: MoreThan(credential.createdAt),
+      },
+    });
+    return !!copy;
+  }
+
+  /** An email failure must not stop a refresh or a publish. The page shows the state too. */
+  private async notifyReconnect(credentialId: string): Promise<void> {
+    try {
+      const credential = await this.credentialRepository.findOne({
+        where: { id: credentialId },
+        relations: { user: true },
+      });
+      if (!credential?.user?.email) return;
+      await this.emailService.sendReconnectEmail(
+        credential.user.email,
+        credential.platform,
+        credential.accountName ?? credential.name,
+      );
+    } catch (error: any) {
+      this.logger.error(`The reconnect email for credential ${credentialId} failed: ${error.message}`);
+    }
   }
 
   /**
@@ -286,35 +356,20 @@ export class CredentialsService {
   }
 
   /**
-   * Get decrypted access token by credential ID (tenant-scoped - no userId check)
-   * Automatically refreshes the token if it's expired or about to expire.
+   * Get decrypted access token by credential ID (tenant-scoped - no userId check).
+   * Gives null when the account has no token that works.
    */
   async getDecryptedAccessToken(credentialId: string): Promise<string | null> {
     const credential = await this.credentialRepository.findOne({
       where: { id: credentialId, isActive: true },
     });
     if (!credential?.accessToken) return null;
-
-    // Auto-refresh if token is expired and a refresh token exists
-    if (credential.refreshToken && this.isTokenExpired(credential)) {
-      try {
-        this.logger.log(`Auto-refreshing expired token for credential ${credential.id}`);
-        await this.refreshTokenById(credential);
-        // Reload credential to get updated values
-        const updated = await this.credentialRepository.findOne({
-          where: { id: credentialId, isActive: true },
-        });
-        if (updated?.accessToken) {
-          return this.encryptionService.decrypt(updated.accessToken);
-        }
-        // Fall through to return original token if reload fails
-      } catch (error) {
-        this.logger.error(`Auto-refresh failed for credential ${credentialId}: ${error}`);
-        // Return existing token even if refresh fails — it might still be accepted
-      }
+    try {
+      return await this.freshAccessToken(credential);
+    } catch (error: any) {
+      this.logger.warn(`No access token for credential ${credentialId}: ${error.message}`);
+      return null;
     }
-
-    return this.encryptionService.decrypt(credential.accessToken);
   }
 
   /**
@@ -331,83 +386,58 @@ export class CredentialsService {
   }
 
   /**
-   * Cron job: refreshes tokens that expire within the next 12 hours.
-   * Runs every 12 hours as a safety net for credentials that haven't
-   * been touched via on-demand auto-refresh (getAccessToken etc.).
-   * Short-lived tokens (YouTube 1h, X 2h) are handled on-demand;
-   * this catches the rest before they'd silently go stale.
+   * Refreshes Instagram and Facebook tokens from 10 days before the expiry, and
+   * the other platforms from 12 hours before. A failed refresh runs again in the
+   * next cron, except when the account needs a new connection.
    */
   @Cron(CronExpression.EVERY_12_HOURS)
   async refreshExpiringTokens(): Promise<void> {
-    const now = new Date();
-    const expiryWindow = new Date(now.getTime() + 12 * 60 * 60 * 1000);
+    const due = (platforms: PlatformName[], ms: number) => ({
+      isActive: true,
+      reauthRequiredAt: IsNull(),
+      platform: In(platforms),
+      tokenExpiresAt: LessThan(new Date(Date.now() + ms)),
+    });
 
+    let credentials: Credential[];
     try {
-      const expiringCredentials = await this.credentialRepository.find({
-        where: {
-          isActive: true,
-          refreshToken: Not(IsNull()),
-          tokenExpiresAt: LessThan(expiryWindow),
-        },
+      credentials = await this.credentialRepository.find({
+        where: [
+          due(SELF_REFRESHING, CRON_MARGIN.selfRefreshing),
+          due(WITH_REFRESH_TOKEN, CRON_MARGIN.withRefreshToken),
+        ],
       });
+    } catch (error: any) {
+      this.logger.error(`[Cron] Query error: ${error.message}`);
+      return;
+    }
 
-      if (expiringCredentials.length === 0) return;
-
-      this.logger.log(
-        `[Cron] Found ${expiringCredentials.length} credential(s) expiring within 12 hours, refreshing...`,
-      );
-
-      for (const credential of expiringCredentials) {
-        try {
-          await this.refreshTokenById(credential);
-          this.logger.log(`[Cron] Refreshed ${credential.id} (${credential.platform})`);
-        } catch (error) {
-          this.logger.error(`[Cron] Refresh failed for ${credential.id}: ${error}`);
-        }
+    for (const { id } of credentials) {
+      try {
+        await this.refreshLocked(id, CRON_MARGIN);
+      } catch (error: any) {
+        this.logger.error(`[Cron] Refresh failed for ${id}: ${error.message}`);
       }
-    } catch (error) {
-      this.logger.error(`[Cron] Query error: ${error}`);
     }
   }
 
   /**
-   * Test credential connection
+   * Test credential connection: read the account from the platform.
    */
   async testConnection(
     credentialId: string,
     tenantId: string,
   ): Promise<boolean> {
     const credential = await this.getCredential(credentialId, tenantId);
-    const access_token = await this.getAccessToken(credentialId, tenantId);
-
-    // Test based on platform
-    switch (credential!.platform) {
-      case PlatformName.X:
-        return this.testTwitterConnection(access_token);
-      case PlatformName.FACEBOOK:
-        return this.testFacebookConnection(access_token);
-      case PlatformName.INSTAGRAM:
-        return this.testFacebookConnection(access_token);
-      case PlatformName.TIKTOK:
-        return this.testTiktokConnection(access_token);
-      // Add other platforms
-      default:
-        return false;
+    if (!credential) return false;
+    try {
+      const accessToken = await this.freshAccessToken(credential);
+      await this.oauthService.getAccountInfo(credential.platform, accessToken);
+      return true;
+    } catch (error: any) {
+      const reason = error.response ? describeProviderError(error) : error.message;
+      this.logger.warn(`Connection test failed for credential ${credentialId}: ${reason}`);
+      return false;
     }
-  }
-
-  private async testTwitterConnection(accessToken: string): Promise<boolean> {
-    // Test Twitter API connection
-    return true;
-  }
-
-  private async testFacebookConnection(accessToken: string): Promise<boolean> {
-    // Test Facebook API connection
-    return true;
-  }
-
-  private async testTiktokConnection(accessToken: string): Promise<boolean> {
-    // Test Facebook API connection
-    return true;
   }
 }

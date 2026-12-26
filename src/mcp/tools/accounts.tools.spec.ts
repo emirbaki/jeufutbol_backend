@@ -55,6 +55,14 @@ describe('AccountToolsGroup', () => {
     );
   });
 
+  it('shows an account that needs a new connection', async () => {
+    creds.listCredentials.mockResolvedValue([
+      { id: 'c1', platform: 'x', accountName: 'A', tokenExpiresAt: new Date(Date.now() + 60000), reauthRequiredAt: new Date(), workspaceId: 'w1' },
+    ]);
+    const out: any = await tool('list_connected_accounts').handler({}, ctx);
+    expect(out.accounts[0].tokenState).toBe('reauth_required');
+  });
+
   it('passes the platform filter and says how to connect an account', async () => {
     creds.listCredentials.mockResolvedValue([]);
     const out: any = await tool('list_connected_accounts').handler({ platform: 'x' }, ctx);

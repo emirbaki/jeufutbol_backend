@@ -1,70 +1,33 @@
-import { Module, Global } from '@nestjs/common';
+import { Module, Global, Logger } from '@nestjs/common';
 import { CacheModule } from '@nestjs/cache-manager';
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import { redisStore } from 'cache-manager-ioredis-yet';
+import { RedisOptions } from 'ioredis';
+import { getQueueConfig } from '../queue/queue.config';
+import { createRedisKeyv } from './redis-keyv.store';
+
+const DEFAULT_TTL_MS = 60 * 1000;
+
+/** REDIS_URL wins (redis://:password@host:port). Else the REDIS_HOST settings of the queues. */
+export function cacheConnection(configService: ConfigService): string | RedisOptions {
+  const redisUrl = configService.get<string>('REDIS_URL');
+  if (redisUrl) {
+    if (/^rediss?:\/\//.test(redisUrl) && URL.canParse(redisUrl)) return redisUrl;
+    new Logger('RedisCacheModule').error('REDIS_URL is not valid. The cache uses REDIS_HOST.');
+  }
+  const { host, port, password } = getQueueConfig(configService).connection as RedisOptions;
+  return { host, port, password };
+}
 
 @Global()
 @Module({
   imports: [
     CacheModule.registerAsync({
       imports: [ConfigModule],
-      useFactory: async (configService: ConfigService) => {
-        const redisUrl = configService.get<string>('REDIS_URL');
-        let storeConfig: any = {};
-
-        if (redisUrl) {
-          // Parse REDIS_URL if available (e.g. from Dokploy/Render)
-          // redis://:password@host:port
-          try {
-            const url = new URL(redisUrl);
-            storeConfig = {
-              host: url.hostname,
-              port: parseInt(url.port || '6379'),
-              password: url.password,
-              username: url.username,
-            };
-          } catch (e) {
-            console.error('Invalid REDIS_URL:', e);
-          }
-        } else {
-          // Fallback to individual variables
-          let redisHost = configService.get<string>('REDIS_HOST', 'localhost');
-          let redisPort = configService.get<number>('REDIS_PORT', 6379);
-
-          // Strip protocol if present (handle URLs like http://31.97.217.52:6379)
-          if (redisHost.includes('://')) {
-            try {
-              const url = new URL(redisHost);
-              redisHost = url.hostname;
-              if (url.port) {
-                redisPort = parseInt(url.port, 10);
-              }
-            } catch (error) {
-              // If URL parsing fails, try to strip protocol manually
-              redisHost = redisHost.replace(/^https?:\/\//, '');
-              // Extract port if present
-              const portMatch = redisHost.match(/:(\d+)$/);
-              if (portMatch) {
-                redisPort = parseInt(portMatch[1], 10);
-                redisHost = redisHost.replace(/:(\d+)$/, '');
-              }
-            }
-          }
-
-          storeConfig = {
-            host: redisHost,
-            port: redisPort,
-            password: configService.get<string>('REDIS_PASSWORD'),
-          };
-        }
-
-        return {
-          store: await redisStore({
-            ...storeConfig,
-            ttl: 60 * 1000, // Default TTL 1 minute
-          }),
-        };
-      },
+      // The option is "stores". Version 3 ignores "store" and uses the memory of the process.
+      useFactory: (configService: ConfigService) => ({
+        stores: [createRedisKeyv(cacheConnection(configService), DEFAULT_TTL_MS)],
+        ttl: DEFAULT_TTL_MS,
+      }),
       inject: [ConfigService],
     }),
   ],

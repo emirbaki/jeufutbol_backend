@@ -3,6 +3,7 @@ import { AppModule } from './app.module';
 import { ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import helmet from 'helmet';
+import { ALLOWED_ORIGINS } from './utils/allowed-origins';
 
 // import * as fs from 'fs';
 
@@ -21,15 +22,7 @@ async function bootstrap() {
     rawBody: true, // Required for webhook signature verification
   });
   app.enableCors({
-    origin: [
-      'http://localhost:4000',
-      'http://localhost:4200',
-      'https://jeufutbol.com.tr',
-      'https://www.jeufutbol.com.tr',
-      /^https:\/\/[a-zA-Z0-9-]+\.jeufutbol\.com\.tr$/,
-      /^http:\/\/[a-zA-Z0-9-]+\.localhost:4200$/,
-      /^http:\/\/[a-zA-Z0-9-]+\.localhost:4000$/,
-    ],
+    origin: ALLOWED_ORIGINS,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Tenant-Subdomain', 'X-Workspace-Id', 'jeu-api-key'],

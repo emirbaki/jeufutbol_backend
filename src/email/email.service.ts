@@ -410,6 +410,22 @@ export class EmailService {
   }
 
   /**
+   * Tell the person who connected an account that it needs a new connection
+   */
+  async sendReconnectEmail(email: string, platform: string, accountName: string): Promise<void> {
+    const escape = (v: string) => v.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+    const link = this.frontendUrl
+      ? `<p><a href="${this.frontendUrl}/credentials">Reconnect the account</a></p>`
+      : '';
+    await this.sendNotificationEmail(
+      email,
+      `Reconnect your ${platform} account`,
+      `<p>JeuHub cannot refresh the access to your ${escape(platform)} account <b>${escape(accountName)}</b>.</p>
+       <p>Posts to this account fail until you connect it again on the credentials page.</p>${link}`,
+    );
+  }
+
+  /**
    * Send generic notification email
    */
   async sendNotificationEmail(

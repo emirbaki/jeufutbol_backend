@@ -17,6 +17,8 @@ import { TenancyModule } from 'src/tenancy/tenancy.module';
 
 import { Tenant } from '../entities/tenant.entity';
 import { TenancyService } from 'src/tenancy/tenancy.service';
+import { OAuthStateService } from './oauth-state.service';
+import { EmailModule } from '../email/email.module';
 import { WorkspacesModule } from '../workspaces/workspaces.module';
 
 @Module({
@@ -28,11 +30,13 @@ import { WorkspacesModule } from '../workspaces/workspaces.module';
     AuthModule,
     TenancyModule,
     WorkspacesModule,
+    EmailModule,
   ],
   controllers: [CredentialsController],
   providers: [
     CredentialsService,
     OAuthService,
+    OAuthStateService,
     EncryptionService,
     CredentialsResolver,
     TokenRefreshService,

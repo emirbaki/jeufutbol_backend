@@ -18,7 +18,7 @@ describe('CredentialsService (tenant and workspace)', () => {
     };
     workspaces = { resolve: jest.fn() };
     const enc = { encrypt: (v: string) => `enc:${v}` };
-    svc = new CredentialsService(repo as any, enc as any, {} as any, workspaces as any);
+    svc = new CredentialsService(repo as any, enc as any, {} as any, workspaces as any, {} as any, {} as any);
   });
 
   it('listCredentials filters by tenant, not by user', async () => {

@@ -209,11 +209,9 @@ type Credential {
   platform: String!
   type: String!
   userId: String!
-  encryptedData: String!
-  refreshToken: String
-  accessToken: String
-  accessSecret: String
   tokenExpiresAt: DateTime
+  reauthRequiredAt: DateTime
+  lastRefreshError: String
   accountId: String
   accountName: String
   accountImage: String
