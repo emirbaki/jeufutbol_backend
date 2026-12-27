@@ -14,6 +14,7 @@ import { PlatformType } from '../enums/platform-type.enum';
 
 @ObjectType()
 @Entity('post_analytics')
+@Index('IDX_post_analytics_post_date', ['publishedPostId', 'fetchedAt'])
 export class PostAnalytics {
     @Field(() => ID)
     @PrimaryGeneratedColumn('uuid')

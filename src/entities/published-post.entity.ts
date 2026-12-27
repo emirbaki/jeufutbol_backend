@@ -5,6 +5,7 @@ import {
   CreateDateColumn,
   ManyToOne,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { ObjectType, Field, ID } from '@nestjs/graphql';
 import { GraphQLJSON } from 'graphql-type-json';
@@ -21,6 +22,8 @@ registerEnumType(PlatformType, {
 
 @ObjectType()
 @Entity('published_posts')
+@Index('IDX_published_posts_post', ['postId'])
+@Index('IDX_published_posts_tenant_date', ['tenantId', 'publishedAt'])
 export class PublishedPost {
   @Field(() => ID)
   @PrimaryGeneratedColumn('uuid')

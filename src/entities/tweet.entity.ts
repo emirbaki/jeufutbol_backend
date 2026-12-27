@@ -4,6 +4,7 @@ import {
   Column,
   CreateDateColumn,
   OneToMany,
+  Index,
 } from 'typeorm';
 import { ObjectType, Field, ID, Int } from '@nestjs/graphql';
 import { Insight } from './insight.entity';
@@ -11,6 +12,7 @@ import { TweetMonitoredProfile } from './tweet-monitored-profile.entity';
 
 @ObjectType()
 @Entity('tweets')
+@Index('IDX_tweets_created', ['createdAt'])
 export class Tweet {
   @Field(() => ID)
   @PrimaryGeneratedColumn('uuid')

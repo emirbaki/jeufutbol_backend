@@ -5,6 +5,7 @@ import {
     CreateDateColumn,
     ManyToOne,
     JoinColumn,
+    Index,
     Unique,
 } from 'typeorm';
 import { ObjectType, Field, ID } from '@nestjs/graphql';
@@ -18,6 +19,7 @@ import { MonitoredProfile } from './monitored-profile.entity';
  */
 @ObjectType()
 @Entity('tweet_monitored_profiles')
+@Index('IDX_tweet_monitored_profile_monitoredProfileId', ['monitoredProfileId'])
 @Unique(['tweetId', 'monitoredProfileId'])
 export class TweetMonitoredProfile {
     @Field(() => ID)

@@ -7,6 +7,7 @@ import {
   ManyToOne,
   OneToMany,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { Field, ObjectType, ID } from '@nestjs/graphql';
 import { User } from '../../entities/user.entity';
@@ -15,6 +16,7 @@ import { Workspace } from '../../entities/workspace.entity';
 
 @ObjectType()
 @Entity('chat_sessions')
+@Index('IDX_chat_sessions_user_workspace', ['userId', 'workspaceId'])
 export class ChatSession {
   @Field(() => ID)
   @PrimaryGeneratedColumn('uuid')
