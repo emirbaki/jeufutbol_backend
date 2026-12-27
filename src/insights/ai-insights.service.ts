@@ -8,6 +8,7 @@ import { TweetMonitoredProfile } from '../entities/tweet-monitored-profile.entit
 import { MonitoredProfile } from '../entities/monitored-profile.entity';
 import { Insight, InsightType } from '../entities/insight.entity';
 import { VectorDbService } from './vector-db.service';
+import { findLatestTweets } from '../tweets/latest-tweets.query';
 import { LLMService, LLMProvider, LLMTypes } from './llm.service';
 import { createReactAgent } from '@langchain/langgraph/prebuilt';
 import { MemorySaver } from '@langchain/langgraph';
@@ -224,38 +225,6 @@ export class AIInsightsService {
       throw error;
     }
   }
-  /**
-   * Get tweets for multiple profile IDs via junction table (helper for insights)
-   */
-  private async getTweetsByProfileIds(
-    profileIds: string[],
-    since?: Date,
-  ): Promise<Tweet[]> {
-    if (!profileIds.length) return [];
-
-    const links = await this.tweetMonitoredProfileRepository.find({
-      where: { monitoredProfileId: In(profileIds) },
-      relations: ['tweet'],
-    });
-
-    // Get unique tweets
-    const tweetMap = new Map<string, Tweet>();
-    links.forEach((link) => {
-      if (link.tweet && !tweetMap.has(link.tweet.id)) {
-        tweetMap.set(link.tweet.id, link.tweet);
-      }
-    });
-
-    // Filter by date if provided and sort
-    let tweets = Array.from(tweetMap.values());
-    if (since) {
-      tweets = tweets.filter((t) => t.createdAt >= since);
-    }
-
-    return tweets
-      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-      .slice(0, 100);
-  }
 
   /**
    * Generate AI insights for a user (Queue-based - returns job ID)
@@ -343,7 +312,7 @@ export class AIInsightsService {
           const weekAgo = new Date();
           weekAgo.setDate(weekAgo.getDate() - 7);
           const profileIds = profiles.map((p) => p.id);
-          relevantTweets = await this.getTweetsByProfileIds(profileIds, weekAgo);
+          relevantTweets = await findLatestTweets(this.tweetRepository, profileIds, { since: weekAgo, limit: 100 });
           this.logger.log(
             `Using ${relevantTweets.length} recent tweets as fallback`,
           );
@@ -353,7 +322,7 @@ export class AIInsightsService {
         const weekAgo = new Date();
         weekAgo.setDate(weekAgo.getDate() - 7);
         const profileIds = profiles.map((p) => p.id);
-        relevantTweets = await this.getTweetsByProfileIds(profileIds, weekAgo);
+        relevantTweets = await findLatestTweets(this.tweetRepository, profileIds, { since: weekAgo, limit: 100 });
       }
 
       if (relevantTweets.length === 0) {
