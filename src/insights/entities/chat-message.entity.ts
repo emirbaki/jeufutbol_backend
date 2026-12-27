@@ -5,6 +5,7 @@ import {
   CreateDateColumn,
   ManyToOne,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { Field, ObjectType, ID } from '@nestjs/graphql';
 import { ChatSession } from './chat-session.entity';
@@ -12,6 +13,7 @@ import GraphQLJSON from 'graphql-type-json';
 
 @ObjectType()
 @Entity('chat_messages')
+@Index('IDX_chat_messages_session_date', ['sessionId', 'createdAt'])
 export class ChatMessage {
   @Field(() => ID)
   @PrimaryGeneratedColumn('uuid')

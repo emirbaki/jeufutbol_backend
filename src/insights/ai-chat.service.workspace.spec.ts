@@ -42,6 +42,24 @@ describe('AiChatService workspaces', () => {
     expect(build).toHaveBeenCalledWith('u1', 't1', 'w-session');
   });
 
+  it.each(['chatWithAI', 'streamChatWithAI'] as const)('%s reads the last 20 messages before it saves the new one', async (method) => {
+    sessions.findOne.mockResolvedValue({ id: 's1', userId: 'u1', workspaceId: 'w1' });
+    const order: string[] = [];
+    messages.save.mockImplementation(async () => order.push('save'));
+    messages.find.mockImplementation(async () => {
+      order.push('find');
+      return [{ role: 'assistant', content: 'newest' }, { role: 'user', content: 'older' }];
+    });
+    const recent = jest.spyOn(svc as any, 'recentHistory');
+    jest.spyOn(svc, 'buildAgentTools').mockRejectedValue(new Error('stop'));
+    await (svc as any)[method]('u1', 't1', 's1', 'hello', 'openai').catch(() => undefined);
+
+    expect(messages.find).toHaveBeenCalledWith({ where: { sessionId: 's1' }, order: { createdAt: 'DESC' }, take: 20 });
+    expect(order.slice(0, 2)).toEqual(['find', 'save']);
+    const history = (await recent.mock.results[0].value) as any[];
+    expect(history.map((m) => m.content)).toEqual(['older', 'newest']);
+  });
+
   it('a new session uses the given workspace', async () => {
     const build = jest.spyOn(svc, 'buildAgentTools').mockRejectedValue(new Error('stop'));
     await svc.chatWithAI('u1', 't1', null, 'hello', 'openai' as any, undefined, 'w-active').catch(() => undefined);

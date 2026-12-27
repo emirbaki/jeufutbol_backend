@@ -1,5 +1,5 @@
 import { Resolver, Query, Mutation, Args, Int } from '@nestjs/graphql';
-import { UseGuards, UseInterceptors, Inject } from '@nestjs/common';
+import { ForbiddenException, UseGuards, UseInterceptors, Inject } from '@nestjs/common';
 import {
   CacheInterceptor,
   CacheTTL,
@@ -117,8 +117,9 @@ export class AIInsightsResolver {
     @Args('query') query: string,
     @Args('limit', { nullable: true, type: () => Int }) limit?: number,
     @Args('offset', { nullable: true, type: () => Int }) offset?: number,
+    @ActiveWorkspace() workspace?: Workspace,
   ) {
-    return this.aiInsightsService.searchTweets(query, limit || 10, offset || 0);
+    return this.aiInsightsService.searchTweets(query, workspace!, limit || 10, offset || 0);
   }
 
   @Mutation(() => JobIdResponse, {
@@ -202,10 +203,18 @@ export class AIInsightsResolver {
     return result;
   }
 
-  @Mutation(() => Boolean)
+  @Mutation(() => Boolean, {
+    description: 'Queue all tweets of the organization for a new index. Only for an admin.',
+  })
   @RequireScopes(ApiKeyScope.INSIGHTS_GENERATE)
-  async reindexAllTweets(): Promise<boolean> {
-    const result = await this.aiInsightsService.reindexAllTweets();
-    return result.success;
+  async reindexAllTweets(
+    @CurrentUser() user: User,
+    @CurrentApiKey() apiKey: ApiKey,
+  ): Promise<boolean> {
+    if ((await this.accessService.accessFor(user, apiKey)) !== 'all') {
+      throw new ForbiddenException('Only an admin, or an API key for all branches, can index all tweets again.');
+    }
+    await this.aiInsightsService.reindexTenantTweets(user?.tenantId || apiKey?.tenantId);
+    return true;
   }
 }

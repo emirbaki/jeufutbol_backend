@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In, MoreThanOrEqual } from 'typeorm';
+import { Repository, MoreThanOrEqual } from 'typeorm';
 import { PostAnalytics } from '../entities/post-analytics.entity';
 import { AnalyticsSettings } from '../entities/analytics-settings.entity';
 import { PublishedPost } from '../entities/published-post.entity';
@@ -18,9 +18,25 @@ export interface RawAnalyticsData {
     settings: AnalyticsSettings;
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The numbers of an old post change slowly. A post of the last 30 days refreshes
+ * in each round, and an older one once a week. A post without any record after
+ * 90 days probably no longer exists on the platform.
+ */
+export function isRefreshDue(publishedAt: Date, lastFetch?: Date, now = Date.now()): boolean {
+    const age = now - publishedAt.getTime();
+    if (age <= 30 * DAY_MS) return true;
+    if (!lastFetch) return age <= 90 * DAY_MS;
+    return now - lastFetch.getTime() >= 7 * DAY_MS;
+}
+
 @Injectable()
 export class AnalyticsService {
     private readonly logger = new Logger(AnalyticsService.name);
+    /** The tenants with a refresh that runs now. */
+    private readonly refreshing = new Set<string>();
 
     constructor(
         @InjectRepository(PostAnalytics)
@@ -67,23 +83,53 @@ export class AnalyticsService {
         });
 
         const postIds = publishedPosts.map(p => p.id);
+        // Only the newest record of each post. The page does not use the older ones.
         const analytics = postIds.length > 0
-            ? await this.postAnalyticsRepo.find({
-                where: { publishedPostId: In(postIds) },
-                order: { fetchedAt: 'DESC' },
-            })
+            ? await this.postAnalyticsRepo
+                .createQueryBuilder('a')
+                .distinctOn(['a.publishedPostId'])
+                .where('a.publishedPostId IN (:...postIds)', { postIds })
+                .orderBy('a.publishedPostId')
+                .addOrderBy('a.fetchedAt', 'DESC')
+                .getMany()
             : [];
+        analytics.sort((a, b) => b.fetchedAt.getTime() - a.fetchedAt.getTime());
 
         return { analytics, publishedPosts, settings };
     }
 
     async refreshTenantAnalytics(tenantId: string): Promise<void> {
+        // A long refresh can still run when the hourly cron or a person starts the next one.
+        if (this.refreshing.has(tenantId)) {
+            this.logger.log(`[Analytics] A refresh already runs for tenant: ${tenantId}`);
+            return;
+        }
+        this.refreshing.add(tenantId);
+        try {
+            await this.refreshDuePosts(tenantId);
+        } finally {
+            this.refreshing.delete(tenantId);
+        }
+    }
+
+    private async refreshDuePosts(tenantId: string): Promise<void> {
         this.logger.log(`[Analytics] Refreshing analytics for tenant: ${tenantId}`);
 
-        const publishedPosts = await this.publishedPostRepo.find({
+        const allPosts = await this.publishedPostRepo.find({
             where: { tenantId },
             relations: ['post'],
         });
+        const rows: { id: string; last: Date }[] = await this.postAnalyticsRepo
+            .createQueryBuilder('a')
+            .innerJoin('a.publishedPost', 'p')
+            .select('a.publishedPostId', 'id')
+            .addSelect('MAX(a.fetchedAt)', 'last')
+            .where('p.tenantId = :tenantId', { tenantId })
+            .groupBy('a.publishedPostId')
+            .getRawMany();
+        const lastFetch = new Map(rows.map((r) => [r.id, new Date(r.last)]));
+        const publishedPosts = allPosts.filter((p) => isRefreshDue(p.publishedAt, lastFetch.get(p.id)));
+        this.logger.log(`[Analytics] ${publishedPosts.length} of ${allPosts.length} posts are due`);
 
         for (const publishedPost of publishedPosts) {
             try {

@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { Tweet } from '../entities/tweet.entity';
 import { TweetMonitoredProfile } from '../entities/tweet-monitored-profile.entity';
+import { findLatestTweets } from './latest-tweets.query';
 
 import { Rettiwt } from 'rettiwt-api';
 import { Tweet as RettiwtTweet } from 'rettiwt-api';
@@ -383,32 +384,26 @@ export class TweetsService {
   ): Promise<any[]> {
     if (!monitoredProfileIds.length) return [];
 
+    const tweets = await findLatestTweets(this.tweetRepository, monitoredProfileIds, { limit, offset });
+    if (tweets.length === 0) return [];
+
     const links = await this.tweetMonitoredProfileRepository.find({
-      where: { monitoredProfileId: In(monitoredProfileIds) },
-      relations: ['tweet'],
+      where: {
+        tweetId: In(tweets.map((t) => t.id)),
+        monitoredProfileId: In(monitoredProfileIds),
+      },
       order: { linkedAt: 'DESC' },
     });
-
-    // Build map of tweet to its first associated profileId
-    const tweetProfileMap = new Map<string, string>();
-    const tweetMap = new Map<string, Tweet>();
-
-    links.forEach((link) => {
-      if (link.tweet && !tweetMap.has(link.tweet.id)) {
-        tweetMap.set(link.tweet.id, link.tweet);
-        tweetProfileMap.set(link.tweet.id, link.monitoredProfileId);
-      }
-    });
-
-    // Sort by createdAt and apply pagination
-    const tweets = Array.from(tweetMap.values())
-      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-      .slice(offset, offset + limit);
+    // The newest link of a tweet names its profile
+    const profileOf = new Map<string, string>();
+    for (const link of links) {
+      if (!profileOf.has(link.tweetId)) profileOf.set(link.tweetId, link.monitoredProfileId);
+    }
 
     // Attach monitoredProfileId to each tweet for frontend matching
     return tweets.map((tweet) => ({
       ...tweet,
-      monitoredProfileId: tweetProfileMap.get(tweet.id),
+      monitoredProfileId: profileOf.get(tweet.id),
     }));
   }
 

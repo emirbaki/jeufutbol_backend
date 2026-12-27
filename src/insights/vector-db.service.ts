@@ -223,9 +223,10 @@ export class VectorDbService implements OnModuleInit {
   }
 
   /**
-   * Search for similar documents
+   * Search for similar documents. The index holds the tweets of all tenants, so
+   * the caller names the X accounts whose tweets can appear.
    */
-  async search(query: string, limit = 10, offset = 0): Promise<VectorSearchResult[]> {
+  async search(query: string, usernames: string[], limit = 10, offset = 0): Promise<VectorSearchResult[]> {
     try {
       const collection = await this.chromaClient.getCollection({
         name: this.collectionName,
@@ -239,6 +240,7 @@ export class VectorDbService implements OnModuleInit {
       const results = await collection.query({
         queryEmbeddings: queryEmbeddings,
         nResults: limit + offset,
+        where: { username: { $in: usernames } },
       });
 
       // Handle empty results
@@ -275,28 +277,6 @@ export class VectorDbService implements OnModuleInit {
       this.logger.log(`Deleted ${ids.length} documents from ChromaDB`);
     } catch (error) {
       this.logger.error(`Failed to delete documents: ${error.message}`);
-      throw error;
-    }
-  }
-
-  /**
-   * Reset the collection (delete and recreate)
-   * Used when changing embedding models
-   */
-  async resetCollection(): Promise<void> {
-    try {
-      this.logger.warn('Resetting ChromaDB collection...');
-      try {
-        await this.chromaClient.deleteCollection({ name: this.collectionName });
-        this.logger.log('Deleted existing collection');
-      } catch (e) {
-        // Ignore if collection doesn't exist
-      }
-
-      await this.createCollection();
-      this.logger.log('Collection reset successfully');
-    } catch (error) {
-      this.logger.error(`Failed to reset collection: ${error.message}`);
       throw error;
     }
   }

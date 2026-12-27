@@ -6,7 +6,6 @@ import { GraphQLModule } from '@nestjs/graphql';
 import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
 import { join } from 'path';
 import { GraphqlResolver } from './graphql/graphql.resolver';
-import { DatabaseModule } from './database/database.module';
 import { PostModule } from './post/post.module';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -120,7 +119,6 @@ import { User } from './entities/user.entity';
       }),
       inject: [ConfigService],
     }),
-    DatabaseModule,
     PostModule,
     AuthModule,
     StaticFilesModule,

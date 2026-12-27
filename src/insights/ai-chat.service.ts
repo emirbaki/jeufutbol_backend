@@ -37,6 +37,9 @@ import { VisitPageTool } from './tools/visit-page.tool';
 
 import { WorkspaceAccess, reaches } from '../workspaces/workspace-access.service';
 
+/** The number of earlier messages that the model sees. */
+const HISTORY_LIMIT = 20;
+
 @Injectable()
 export class AiChatService {
   private readonly logger = new Logger(AiChatService.name);
@@ -109,6 +112,18 @@ export class AiChatService {
     });
   }
 
+  /** The last messages of a session, oldest first, as LangChain expects them. */
+  private async recentHistory(sessionId: string): Promise<(HumanMessage | AIMessage)[]> {
+    const newestFirst = await this.chatMessageRepo.find({
+      where: { sessionId },
+      order: { createdAt: 'DESC' },
+      take: HISTORY_LIMIT,
+    });
+    return newestFirst
+      .reverse()
+      .map((m) => (m.role === 'user' ? new HumanMessage(m.content) : new AIMessage(m.content)));
+  }
+
   async chatWithAI(
     userId: string,
     tenantId: string,
@@ -146,27 +161,14 @@ export class AiChatService {
       });
     }
 
-    // 2. Save User Message
+    // 2. Read the history first. The new message goes to the model on its own.
+    const langChainHistory = await this.recentHistory(currentSessionId);
+
+    // 3. Save User Message
     await this.chatMessageRepo.save({
       sessionId: currentSessionId,
       role: 'user',
       content: message,
-    });
-
-    // 3. Prepare History (Context Window)
-    // Fetch last 20 messages for context
-    const history = await this.chatMessageRepo.find({
-      where: { sessionId: currentSessionId },
-      order: { createdAt: 'ASC' }, // LangChain expects chronological order
-      take: 20,
-    });
-
-    const langChainHistory = history.map((msg) => {
-      if (msg.role === 'user') {
-        return new HumanMessage(msg.content);
-      } else {
-        return new AIMessage(msg.content);
-      }
     });
 
     // 4. Initialize Agent
@@ -415,26 +417,14 @@ These tools return only the data of the current workspace. You cannot read the d
       // Update session timestamp
       await this.chatSessionRepo.update(sessionId, { updatedAt: new Date() });
 
+      // Read the history first. The new message goes to the model on its own.
+      const langChainHistory = await this.recentHistory(sessionId);
+
       // Save User Message
       await this.chatMessageRepo.save({
         sessionId,
         role: 'user',
         content: message,
-      });
-
-      // Prepare History
-      const history = await this.chatMessageRepo.find({
-        where: { sessionId },
-        order: { createdAt: 'ASC' },
-        take: 20,
-      });
-
-      const langChainHistory = history.map((msg) => {
-        if (msg.role === 'user') {
-          return new HumanMessage(msg.content);
-        } else {
-          return new AIMessage(msg.content);
-        }
       });
 
       // Initialize Agent

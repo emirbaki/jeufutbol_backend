@@ -16,6 +16,7 @@ import { PostStatusCounts } from '../graphql/types/post-page.type';
 import { UploadService } from 'src/upload/upload.service';
 import { CreatePostInput } from 'src/graphql/inputs/post.input';
 import { QUEUE_NAMES, ASYNC_POLLING_JOBS, SCHEDULED_POST_JOBS } from 'src/queue/queue.config';
+import { CAPPED_BACKOFF, POLLING_ATTEMPTS } from './processors/polling-backoff';
 import { AsyncPostGateway } from './gateways/async-post.gateway';
 import { PublishMode, ScheduledPostJobData } from './processors/scheduled-post.processor';
 import { TikTokCreatorInfo } from 'src/graphql/types/tiktok.type';
@@ -534,16 +535,16 @@ export class PostsService {
           // Update with actual saved ID
           jobData.publishedPostId = savedPost.id;
 
-          // Platform-specific polling settings
-          // TikTok needs more attempts due to content moderation delays
-          const isTikTok = jobData.platform === PlatformType.TIKTOK;
           const pollingOptions = {
             delay: 5000, // Start polling after 5 seconds
-            attempts: isTikTok ? 30 : 15, // TikTok: 30 attempts for moderation delays
+            attempts: POLLING_ATTEMPTS,
             backoff: {
-              type: 'exponential' as const,
-              delay: isTikTok ? 10000 : 5000, // TikTok: 10s base, others: 5s
+              type: CAPPED_BACKOFF,
+              // TikTok moderates each post, so its first checks come later
+              delay: jobData.platform === PlatformType.TIKTOK ? 10000 : 5000,
             },
+            // Each check that finds "still processing" counts as a failure with a stack trace
+            stackTraceLimit: 1,
           };
 
           await this.asyncPollingQueue.add(

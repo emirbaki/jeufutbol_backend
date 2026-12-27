@@ -8,6 +8,7 @@ import { QUEUE_NAMES } from 'src/queue/queue.config';
 import { PublishedPost } from 'src/entities/published-post.entity';
 import { Post, PostStatus } from 'src/entities/post.entity';
 import { PostGatewayFactory } from '../post-gateway.factory';
+import { cappedBackoff } from './polling-backoff';
 import {
     AsyncPostGateway,
     AsyncPollingJobData,
@@ -19,7 +20,9 @@ import {
  *
  * Replaces platform-specific processors with a unified approach
  */
-@Processor(QUEUE_NAMES.ASYNC_POST_POLLING)
+@Processor(QUEUE_NAMES.ASYNC_POST_POLLING, {
+    settings: { backoffStrategy: cappedBackoff },
+})
 export class AsyncPollingProcessor extends WorkerHost {
     private readonly logger = new Logger(AsyncPollingProcessor.name);
 

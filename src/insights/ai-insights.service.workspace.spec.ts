@@ -36,7 +36,7 @@ describe('AIInsightsService workspaces', () => {
     const tweets = { find: jest.fn().mockResolvedValue([{ id: 'tw1' }]) };
     const links = { find: jest.fn().mockResolvedValue([{ tweetId: 'tw1', monitoredProfileId: 'mp1' }]) };
     const vector = { search: jest.fn().mockResolvedValue([{ id: 'tw1' }, { id: 'tw-other-tenant' }]) };
-    profiles.find.mockResolvedValue([{ id: 'mp1' }]);
+    profiles.find.mockResolvedValue([{ id: 'mp1', xUsername: 'club' }]);
     const service = new AIInsightsService(
       tweets as any,
       links as any,

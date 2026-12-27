@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, MoreThan, In } from 'typeorm';
+import { Repository, In, Raw } from 'typeorm';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { Tweet } from '../entities/tweet.entity';
@@ -8,6 +8,7 @@ import { TweetMonitoredProfile } from '../entities/tweet-monitored-profile.entit
 import { MonitoredProfile } from '../entities/monitored-profile.entity';
 import { Insight, InsightType } from '../entities/insight.entity';
 import { VectorDbService } from './vector-db.service';
+import { findLatestTweets } from '../tweets/latest-tweets.query';
 import { LLMService, LLMProvider, LLMTypes } from './llm.service';
 import { createReactAgent } from '@langchain/langgraph/prebuilt';
 import { MemorySaver } from '@langchain/langgraph';
@@ -137,37 +138,30 @@ export class AIInsightsService {
   }
 
   /**
-   * Index tweets to vector database (Internal - called by processor or directly)
-   */
-  /**
-   * Index tweets to vector database (Internal - called by processor or directly)
+   * Index all new tweets of a profile (Internal - called by the processors)
    */
   async indexTweetsToVectorDb(profileId: string): Promise<number> {
     try {
-      // Get the profile first for username
       const profile = await this.monitoredProfileRepository.findOne({
         where: { id: profileId },
       });
 
-      // Get tweets linked to this profile via junction table
-      const links = await this.tweetMonitoredProfileRepository.find({
-        where: { monitoredProfileId: profileId },
-        relations: ['tweet'],
-      });
-
-      // Filter to unindexed tweets
-      const tweets = links
-        .map((link) => link.tweet)
-        .filter((tweet) => tweet && !tweet.isIndexedInVector)
-        .slice(0, 100);
-
-      if (tweets.length === 0) {
-        this.logger.log('No new tweets to index');
-        return 0;
+      let total = 0;
+      for (;;) {
+        // Each round marks its tweets as indexed, so the next round gets other tweets.
+        const tweets = await this.tweetRepository
+          .createQueryBuilder('tweet')
+          .innerJoin('tweet.tweetMonitoredProfiles', 'link', 'link.monitoredProfileId = :profileId', { profileId })
+          .where('tweet.isIndexedInVector = false')
+          .orderBy('tweet.createdAt', 'DESC')
+          .limit(100)
+          .getMany();
+        if (tweets.length === 0) break;
+        total += await this.indexTweetsBatch(tweets, profile?.xUsername || 'unknown');
       }
 
-      this.logger.log(`Found ${tweets.length} unindexed tweets to process`);
-      return await this.indexTweetsBatch(tweets, profile?.xUsername || 'unknown');
+      this.logger.log(`Indexed ${total} new tweets of profile ${profileId}`);
+      return total;
     } catch (error) {
       this.logger.error(`Failed to index tweets: ${error.message}`);
       throw error;
@@ -231,38 +225,6 @@ export class AIInsightsService {
       throw error;
     }
   }
-  /**
-   * Get tweets for multiple profile IDs via junction table (helper for insights)
-   */
-  private async getTweetsByProfileIds(
-    profileIds: string[],
-    since?: Date,
-  ): Promise<Tweet[]> {
-    if (!profileIds.length) return [];
-
-    const links = await this.tweetMonitoredProfileRepository.find({
-      where: { monitoredProfileId: In(profileIds) },
-      relations: ['tweet'],
-    });
-
-    // Get unique tweets
-    const tweetMap = new Map<string, Tweet>();
-    links.forEach((link) => {
-      if (link.tweet && !tweetMap.has(link.tweet.id)) {
-        tweetMap.set(link.tweet.id, link.tweet);
-      }
-    });
-
-    // Filter by date if provided and sort
-    let tweets = Array.from(tweetMap.values());
-    if (since) {
-      tweets = tweets.filter((t) => t.createdAt >= since);
-    }
-
-    return tweets
-      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-      .slice(0, 100);
-  }
 
   /**
    * Generate AI insights for a user (Queue-based - returns job ID)
@@ -311,7 +273,7 @@ export class AIInsightsService {
       if (useVectorSearch && topic) {
         // Use vector search for relevant tweets
         try {
-          const searchResults = await this.vectorDbService.search(topic, 50);
+          const searchResults = await this.vectorDbService.search(topic, await this.indexedUsernames(profiles), 50);
           // The vector index holds the tweets of all tenants. Keep only the
           // tweets of the monitored profiles of this workspace.
           const foundIds = searchResults.map((r) => r.id);
@@ -350,7 +312,7 @@ export class AIInsightsService {
           const weekAgo = new Date();
           weekAgo.setDate(weekAgo.getDate() - 7);
           const profileIds = profiles.map((p) => p.id);
-          relevantTweets = await this.getTweetsByProfileIds(profileIds, weekAgo);
+          relevantTweets = await findLatestTweets(this.tweetRepository, profileIds, { since: weekAgo, limit: 100 });
           this.logger.log(
             `Using ${relevantTweets.length} recent tweets as fallback`,
           );
@@ -360,7 +322,7 @@ export class AIInsightsService {
         const weekAgo = new Date();
         weekAgo.setDate(weekAgo.getDate() - 7);
         const profileIds = profiles.map((p) => p.id);
-        relevantTweets = await this.getTweetsByProfileIds(profileIds, weekAgo);
+        relevantTweets = await findLatestTweets(this.tweetRepository, profileIds, { since: weekAgo, limit: 100 });
       }
 
       if (relevantTweets.length === 0) {
@@ -391,24 +353,56 @@ export class AIInsightsService {
   }
 
   /**
-   * Search for tweets using vector similarity
+   * The usernames of these profiles as the vector index can hold them. Another
+   * workspace can write the same X account with other capital letters, and a
+   * shared tweet keeps the spelling of the last workspace that indexed it.
    */
-  async searchTweets(query: string, limit = 10, offset = 0): Promise<any[]> {
+  private async indexedUsernames(profiles: MonitoredProfile[]): Promise<string[]> {
+    const names = [...new Set(profiles.map((p) => p.xUsername.toLowerCase()))];
+    const spellings = await this.monitoredProfileRepository.find({
+      where: { xUsername: Raw((column) => `LOWER(${column}) IN (:...names)`, { names }) },
+      select: ['id', 'xUsername'],
+    });
+    return [...new Set(spellings.map((p) => p.xUsername))];
+  }
+
+  /**
+   * Search the tweets of the profiles that a workspace monitors, by meaning
+   */
+  async searchTweets(
+    query: string,
+    workspace: { tenantId: string; id: string },
+    limit = 10,
+    offset = 0,
+  ): Promise<any[]> {
     try {
+      const profiles = await this.monitoredProfileRepository.find({
+        where: { tenantId: workspace.tenantId, workspaceId: workspace.id, isActive: true },
+      });
+      if (profiles.length === 0) return [];
+
       this.logger.log(`Searching tweets for query: "${query}" (limit: ${limit}, offset: ${offset})`);
 
-      const searchResults = await this.vectorDbService.search(query, limit, offset);
+      const searchResults = await this.vectorDbService.search(
+        query,
+        await this.indexedUsernames(profiles),
+        limit,
+        offset,
+      );
       const tweetIds = searchResults.map((r) => r.id);
 
       if (tweetIds.length === 0) {
         return [];
       }
 
-      // Fetch full tweet entities with junction table for profile lookup
+      // The links decide what the workspace can see. The vector filter only finds candidates.
+      // The relation loads only the links of this workspace, so no foreign profile ID goes out.
       const tweets = await this.tweetRepository.find({
-        where: { id: In(tweetIds) },
+        where: {
+          id: In(tweetIds),
+          tweetMonitoredProfiles: { monitoredProfileId: In(profiles.map((p) => p.id)) },
+        },
         relations: ['tweetMonitoredProfiles'],
-        order: { createdAt: 'DESC' },
       });
 
       // Create a map for O(1) lookup
@@ -720,25 +714,27 @@ Return ONLY a JSON object with: content, hashtags (array), estimatedReach`;
     const since = new Date();
     since.setHours(since.getHours() - hoursMap[timeRange]);
 
-    let query = this.tweetRepository
+    const query = this.tweetRepository
       .createQueryBuilder('tweet')
-      .leftJoin('tweet.monitoredProfile', 'profile')
       .where('tweet.createdAt >= :since', { since })
       .andWhere(
         '(tweet.likes + tweet.retweets + tweet.replies) >= :minEngagement',
         { minEngagement },
       );
 
-    if (tenantId) {
-      query = query.andWhere('profile.tenantId = :tenantId', { tenantId });
-    }
-
-    if (workspaceId) {
-      query = query.andWhere('profile.workspaceId = :workspaceId', { workspaceId });
-    }
+    // A tweet belongs to a tenant through the profiles that monitor it.
+    const link = query
+      .subQuery()
+      .select('1')
+      .from(TweetMonitoredProfile, 'link')
+      .innerJoin('link.monitoredProfile', 'profile')
+      .where('link.tweetId = tweet.id');
+    if (tenantId) link.andWhere('profile.tenantId = :tenantId');
+    if (workspaceId) link.andWhere('profile.workspaceId = :workspaceId');
+    query.andWhere(`EXISTS ${link.getQuery()}`, { tenantId, workspaceId });
 
     if (topic) {
-      query = query.andWhere('tweet.content ILIKE :topic', {
+      query.andWhere('tweet.content ILIKE :topic', {
         topic: `%${topic}%`,
       });
     }
@@ -866,40 +862,30 @@ Return as a JSON array of strings, no additional formatting.`;
   }
 
   /**
-   * Re-index all tweets in the database
-   * Useful when changing embedding models
+   * Index all tweets of a tenant again. The old entries stay in the vector
+   * database until the new ones replace them, so the search always works.
    */
-  async reindexAllTweets(): Promise<{ success: boolean; count: number }> {
-    try {
-      this.logger.log('Starting full re-indexing of tweets...');
+  async reindexTenantTweets(tenantId: string): Promise<{ profileCount: number }> {
+    const profiles = await this.monitoredProfileRepository.find({
+      where: { tenantId, isActive: true },
+      select: ['id'],
+    });
+    if (profiles.length === 0) return { profileCount: 0 };
 
-      // 1. Reset the vector database collection
-      await this.vectorDbService.resetCollection();
+    const update = this.tweetRepository
+      .createQueryBuilder()
+      .update(Tweet)
+      .set({ isIndexedInVector: false });
+    const links = this.tweetMonitoredProfileRepository
+      .createQueryBuilder('link')
+      .select('link.tweetId')
+      .where('link.monitoredProfileId IN (:...profileIds)')
+      .getQuery();
+    await update
+      .where(`id IN (${links})`, { profileIds: profiles.map((p) => p.id) })
+      .execute();
 
-      // 2. Fetch all tweets with profiles
-      const tweets = await this.tweetRepository.find({
-        relations: ['monitoredProfile'],
-      });
-
-      this.logger.log(`Found ${tweets.length} tweets to re-index.`);
-
-      if (tweets.length === 0) {
-        return { success: true, count: 0 };
-      }
-
-      // 3. Process in chunks to avoid memory issues
-      const chunkSize = 50;
-      for (let i = 0; i < tweets.length; i += chunkSize) {
-        const chunk = tweets.slice(i, i + chunkSize);
-        await this.indexTweetsBatch(chunk);
-        this.logger.log(`Indexed chunk ${i / chunkSize + 1}/${Math.ceil(tweets.length / chunkSize)}`);
-      }
-
-      this.logger.log('Full re-indexing completed successfully.');
-      return { success: true, count: tweets.length };
-    } catch (error) {
-      this.logger.error(`Re-indexing failed: ${error.message}`);
-      throw error;
-    }
+    for (const profile of profiles) await this.queueIndexTweets(profile.id);
+    return { profileCount: profiles.length };
   }
 }
