@@ -61,6 +61,9 @@ async function bootstrap() {
     }),
   );
 
+  // On a stop signal, close the connections and let the queue workers end their job
+  app.enableShutdownHooks();
+
   const port = process.env.PORT || 3000;
 
   await app.listen(port);
