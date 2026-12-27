@@ -720,25 +720,27 @@ Return ONLY a JSON object with: content, hashtags (array), estimatedReach`;
     const since = new Date();
     since.setHours(since.getHours() - hoursMap[timeRange]);
 
-    let query = this.tweetRepository
+    const query = this.tweetRepository
       .createQueryBuilder('tweet')
-      .leftJoin('tweet.monitoredProfile', 'profile')
       .where('tweet.createdAt >= :since', { since })
       .andWhere(
         '(tweet.likes + tweet.retweets + tweet.replies) >= :minEngagement',
         { minEngagement },
       );
 
-    if (tenantId) {
-      query = query.andWhere('profile.tenantId = :tenantId', { tenantId });
-    }
-
-    if (workspaceId) {
-      query = query.andWhere('profile.workspaceId = :workspaceId', { workspaceId });
-    }
+    // A tweet belongs to a tenant through the profiles that monitor it.
+    const link = query
+      .subQuery()
+      .select('1')
+      .from(TweetMonitoredProfile, 'link')
+      .innerJoin('link.monitoredProfile', 'profile')
+      .where('link.tweetId = tweet.id');
+    if (tenantId) link.andWhere('profile.tenantId = :tenantId');
+    if (workspaceId) link.andWhere('profile.workspaceId = :workspaceId');
+    query.andWhere(`EXISTS ${link.getQuery()}`, { tenantId, workspaceId });
 
     if (topic) {
-      query = query.andWhere('tweet.content ILIKE :topic', {
+      query.andWhere('tweet.content ILIKE :topic', {
         topic: `%${topic}%`,
       });
     }
