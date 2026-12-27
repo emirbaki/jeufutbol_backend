@@ -278,26 +278,4 @@ export class VectorDbService implements OnModuleInit {
       throw error;
     }
   }
-
-  /**
-   * Reset the collection (delete and recreate)
-   * Used when changing embedding models
-   */
-  async resetCollection(): Promise<void> {
-    try {
-      this.logger.warn('Resetting ChromaDB collection...');
-      try {
-        await this.chromaClient.deleteCollection({ name: this.collectionName });
-        this.logger.log('Deleted existing collection');
-      } catch (e) {
-        // Ignore if collection doesn't exist
-      }
-
-      await this.createCollection();
-      this.logger.log('Collection reset successfully');
-    } catch (error) {
-      this.logger.error(`Failed to reset collection: ${error.message}`);
-      throw error;
-    }
-  }
 }

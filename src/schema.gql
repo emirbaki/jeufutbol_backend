@@ -562,6 +562,8 @@ type Mutation {
   """Index tweets for ALL monitored profiles (returns array of job IDs)"""
   indexAllTweetsToVector: BatchIndexResponse!
   markInsightAsRead(insightId: String!): Insight!
+
+  """Queue all tweets of the organization for a new index. Only for an admin."""
   reindexAllTweets: Boolean!
   createChatSession(title: String): ChatSession!
   chatWithAI(message: String!, sessionId: String, llmProvider: String, credentialId: Int): ChatResponse!

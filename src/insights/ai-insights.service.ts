@@ -137,37 +137,30 @@ export class AIInsightsService {
   }
 
   /**
-   * Index tweets to vector database (Internal - called by processor or directly)
-   */
-  /**
-   * Index tweets to vector database (Internal - called by processor or directly)
+   * Index all new tweets of a profile (Internal - called by the processors)
    */
   async indexTweetsToVectorDb(profileId: string): Promise<number> {
     try {
-      // Get the profile first for username
       const profile = await this.monitoredProfileRepository.findOne({
         where: { id: profileId },
       });
 
-      // Get tweets linked to this profile via junction table
-      const links = await this.tweetMonitoredProfileRepository.find({
-        where: { monitoredProfileId: profileId },
-        relations: ['tweet'],
-      });
-
-      // Filter to unindexed tweets
-      const tweets = links
-        .map((link) => link.tweet)
-        .filter((tweet) => tweet && !tweet.isIndexedInVector)
-        .slice(0, 100);
-
-      if (tweets.length === 0) {
-        this.logger.log('No new tweets to index');
-        return 0;
+      let total = 0;
+      for (;;) {
+        // Each round marks its tweets as indexed, so the next round gets other tweets.
+        const tweets = await this.tweetRepository
+          .createQueryBuilder('tweet')
+          .innerJoin('tweet.tweetMonitoredProfiles', 'link', 'link.monitoredProfileId = :profileId', { profileId })
+          .where('tweet.isIndexedInVector = false')
+          .orderBy('tweet.createdAt', 'DESC')
+          .limit(100)
+          .getMany();
+        if (tweets.length === 0) break;
+        total += await this.indexTweetsBatch(tweets, profile?.xUsername || 'unknown');
       }
 
-      this.logger.log(`Found ${tweets.length} unindexed tweets to process`);
-      return await this.indexTweetsBatch(tweets, profile?.xUsername || 'unknown');
+      this.logger.log(`Indexed ${total} new tweets of profile ${profileId}`);
+      return total;
     } catch (error) {
       this.logger.error(`Failed to index tweets: ${error.message}`);
       throw error;
@@ -868,40 +861,30 @@ Return as a JSON array of strings, no additional formatting.`;
   }
 
   /**
-   * Re-index all tweets in the database
-   * Useful when changing embedding models
+   * Index all tweets of a tenant again. The old entries stay in the vector
+   * database until the new ones replace them, so the search always works.
    */
-  async reindexAllTweets(): Promise<{ success: boolean; count: number }> {
-    try {
-      this.logger.log('Starting full re-indexing of tweets...');
+  async reindexTenantTweets(tenantId: string): Promise<{ profileCount: number }> {
+    const profiles = await this.monitoredProfileRepository.find({
+      where: { tenantId, isActive: true },
+      select: ['id'],
+    });
+    if (profiles.length === 0) return { profileCount: 0 };
 
-      // 1. Reset the vector database collection
-      await this.vectorDbService.resetCollection();
+    const update = this.tweetRepository
+      .createQueryBuilder()
+      .update(Tweet)
+      .set({ isIndexedInVector: false });
+    const links = this.tweetMonitoredProfileRepository
+      .createQueryBuilder('link')
+      .select('link.tweetId')
+      .where('link.monitoredProfileId IN (:...profileIds)')
+      .getQuery();
+    await update
+      .where(`id IN (${links})`, { profileIds: profiles.map((p) => p.id) })
+      .execute();
 
-      // 2. Fetch all tweets with profiles
-      const tweets = await this.tweetRepository.find({
-        relations: ['monitoredProfile'],
-      });
-
-      this.logger.log(`Found ${tweets.length} tweets to re-index.`);
-
-      if (tweets.length === 0) {
-        return { success: true, count: 0 };
-      }
-
-      // 3. Process in chunks to avoid memory issues
-      const chunkSize = 50;
-      for (let i = 0; i < tweets.length; i += chunkSize) {
-        const chunk = tweets.slice(i, i + chunkSize);
-        await this.indexTweetsBatch(chunk);
-        this.logger.log(`Indexed chunk ${i / chunkSize + 1}/${Math.ceil(tweets.length / chunkSize)}`);
-      }
-
-      this.logger.log('Full re-indexing completed successfully.');
-      return { success: true, count: tweets.length };
-    } catch (error) {
-      this.logger.error(`Re-indexing failed: ${error.message}`);
-      throw error;
-    }
+    for (const profile of profiles) await this.queueIndexTweets(profile.id);
+    return { profileCount: profiles.length };
   }
 }
