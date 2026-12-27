@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, MoreThan, In } from 'typeorm';
+import { Repository, In, Raw } from 'typeorm';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { Tweet } from '../entities/tweet.entity';
@@ -273,7 +273,7 @@ export class AIInsightsService {
       if (useVectorSearch && topic) {
         // Use vector search for relevant tweets
         try {
-          const searchResults = await this.vectorDbService.search(topic, 50);
+          const searchResults = await this.vectorDbService.search(topic, await this.indexedUsernames(profiles), 50);
           // The vector index holds the tweets of all tenants. Keep only the
           // tweets of the monitored profiles of this workspace.
           const foundIds = searchResults.map((r) => r.id);
@@ -353,24 +353,56 @@ export class AIInsightsService {
   }
 
   /**
-   * Search for tweets using vector similarity
+   * The usernames of these profiles as the vector index can hold them. Another
+   * workspace can write the same X account with other capital letters, and a
+   * shared tweet keeps the spelling of the last workspace that indexed it.
    */
-  async searchTweets(query: string, limit = 10, offset = 0): Promise<any[]> {
+  private async indexedUsernames(profiles: MonitoredProfile[]): Promise<string[]> {
+    const names = [...new Set(profiles.map((p) => p.xUsername.toLowerCase()))];
+    const spellings = await this.monitoredProfileRepository.find({
+      where: { xUsername: Raw((column) => `LOWER(${column}) IN (:...names)`, { names }) },
+      select: ['id', 'xUsername'],
+    });
+    return [...new Set(spellings.map((p) => p.xUsername))];
+  }
+
+  /**
+   * Search the tweets of the profiles that a workspace monitors, by meaning
+   */
+  async searchTweets(
+    query: string,
+    workspace: { tenantId: string; id: string },
+    limit = 10,
+    offset = 0,
+  ): Promise<any[]> {
     try {
+      const profiles = await this.monitoredProfileRepository.find({
+        where: { tenantId: workspace.tenantId, workspaceId: workspace.id, isActive: true },
+      });
+      if (profiles.length === 0) return [];
+
       this.logger.log(`Searching tweets for query: "${query}" (limit: ${limit}, offset: ${offset})`);
 
-      const searchResults = await this.vectorDbService.search(query, limit, offset);
+      const searchResults = await this.vectorDbService.search(
+        query,
+        await this.indexedUsernames(profiles),
+        limit,
+        offset,
+      );
       const tweetIds = searchResults.map((r) => r.id);
 
       if (tweetIds.length === 0) {
         return [];
       }
 
-      // Fetch full tweet entities with junction table for profile lookup
+      // The links decide what the workspace can see. The vector filter only finds candidates.
+      // The relation loads only the links of this workspace, so no foreign profile ID goes out.
       const tweets = await this.tweetRepository.find({
-        where: { id: In(tweetIds) },
+        where: {
+          id: In(tweetIds),
+          tweetMonitoredProfiles: { monitoredProfileId: In(profiles.map((p) => p.id)) },
+        },
         relations: ['tweetMonitoredProfiles'],
-        order: { createdAt: 'DESC' },
       });
 
       // Create a map for O(1) lookup

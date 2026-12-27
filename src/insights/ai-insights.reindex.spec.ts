@@ -69,6 +69,35 @@ describe('tweet queries', () => {
     expect(sql[0]).toContain('"profile"."tenantId" =');
   });
 
+  it('searchTweets finds only tweets of the workspace profiles', async () => {
+    const profiles = { find: jest.fn() };
+    profiles.find
+      .mockResolvedValueOnce([{ id: 'mp1', xUsername: 'Club' }])
+      .mockResolvedValueOnce([{ id: 'mp1', xUsername: 'Club' }, { id: 'mp9', xUsername: 'club' }]);
+    const vector = { search: jest.fn().mockResolvedValue([{ id: 'foreign' }, { id: 'tw1' }]) };
+    const tweets = {
+      find: jest.fn().mockResolvedValue([{ id: 'tw1', tweetMonitoredProfiles: [{ monitoredProfileId: 'mp1' }] }]),
+    };
+    const service = new AIInsightsService(
+      tweets as any, {} as any, profiles as any, {} as any, vector as any, {} as any, {} as any, {} as any,
+    );
+    const found = await service.searchTweets('derby', { tenantId: 't1', id: 'w1' }, 10, 0);
+
+    expect(profiles.find.mock.calls[0][0]).toEqual({ where: { tenantId: 't1', workspaceId: 'w1', isActive: true } });
+    expect(vector.search).toHaveBeenCalledWith('derby', ['Club', 'club'], 10, 0);
+    expect(tweets.find.mock.calls[0][0].where.tweetMonitoredProfiles.monitoredProfileId.value).toEqual(['mp1']);
+    expect(found.map((t) => [t.id, t.monitoredProfileId])).toEqual([['tw1', 'mp1']]);
+  });
+
+  it('searchTweets does not search for a workspace without profiles', async () => {
+    const vector = { search: jest.fn() };
+    const service = new AIInsightsService(
+      {} as any, {} as any, { find: jest.fn().mockResolvedValue([]) } as any, {} as any, vector as any, {} as any, {} as any, {} as any,
+    );
+    await expect(service.searchTweets('derby', { tenantId: 't1', id: 'w1' })).resolves.toEqual([]);
+    expect(vector.search).not.toHaveBeenCalled();
+  });
+
   it('findLatestTweets sorts and limits in the database', async () => {
     await findLatestTweets(dataSource.getRepository(Tweet), ['p1', 'p2'], { limit: 50, offset: 10 });
     expect(sql[0]).toContain('ORDER BY "tweet"."createdAt" DESC');

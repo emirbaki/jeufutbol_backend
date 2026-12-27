@@ -117,8 +117,9 @@ export class AIInsightsResolver {
     @Args('query') query: string,
     @Args('limit', { nullable: true, type: () => Int }) limit?: number,
     @Args('offset', { nullable: true, type: () => Int }) offset?: number,
+    @ActiveWorkspace() workspace?: Workspace,
   ) {
-    return this.aiInsightsService.searchTweets(query, limit || 10, offset || 0);
+    return this.aiInsightsService.searchTweets(query, workspace!, limit || 10, offset || 0);
   }
 
   @Mutation(() => JobIdResponse, {

@@ -223,9 +223,10 @@ export class VectorDbService implements OnModuleInit {
   }
 
   /**
-   * Search for similar documents
+   * Search for similar documents. The index holds the tweets of all tenants, so
+   * the caller names the X accounts whose tweets can appear.
    */
-  async search(query: string, limit = 10, offset = 0): Promise<VectorSearchResult[]> {
+  async search(query: string, usernames: string[], limit = 10, offset = 0): Promise<VectorSearchResult[]> {
     try {
       const collection = await this.chromaClient.getCollection({
         name: this.collectionName,
@@ -239,6 +240,7 @@ export class VectorDbService implements OnModuleInit {
       const results = await collection.query({
         queryEmbeddings: queryEmbeddings,
         nResults: limit + offset,
+        where: { username: { $in: usernames } },
       });
 
       // Handle empty results
