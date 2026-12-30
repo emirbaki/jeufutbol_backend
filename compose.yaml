@@ -11,6 +11,9 @@ services:
   server:
     build:
       context: .
+    # Without this line the backend stays off after a restart of the server or of Docker,
+    # and when the database or ChromaDB starts later than the backend.
+    restart: unless-stopped
     ports:
       - 3001:3000
     labels:
